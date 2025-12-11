@@ -1,0 +1,476 @@
+// app.js
+// Minimal Trello-style app in one file: auth, projects, boards, columns, tasks, comments, websockets
+
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const http = require('http');
+const { Server } = require('socket.io');
+const cors = require('cors');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: "*", // for demo; restrict in production
+    methods: ["GET", "POST", "PATCH", "DELETE"]
+  }
+});
+
+app.use(cors());
+app.use(express.json());
+
+// ======== CONFIG ========
+
+const JWT_SECRET = 'super-secret-key-change-this';
+
+// ======== IN-MEMORY DATA STORE (replace with DB in real app) ========
+
+let users = [];          // { id, email, name, passwordHash }
+let projects = [];       // { id, name, ownerId, memberIds: [] }
+let boards = [];         // { id, name, projectId }
+let columns = [];        // { id, name, boardId, position }
+let tasks = [];          // { id, title, description, columnId, assigneeId, createdBy, position }
+let comments = [];       // { id, taskId, authorId, body }
+let notifications = [];  // { id, userId, type, data, read }
+
+// Simple id generator
+let nextId = 1;
+const genId = () => (nextId++).toString();
+
+// ======== AUTH MIDDLEWARE ========
+
+function authRequired(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).json({ error: 'Missing Authorization header' });
+  const token = authHeader.replace('Bearer ', '');
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    req.user = { id: payload.id, email: payload.email };
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+
+// ======== HELPER FUNCTIONS ========
+
+function getUserById(id) {
+  return users.find(u => u.id === id);
+}
+
+function getProjectById(id) {
+  return projects.find(p => p.id === id);
+}
+
+function getBoardById(id) {
+  return boards.find(b => b.id === id);
+}
+
+function getColumnById(id) {
+  return columns.find(c => c.id === id);
+}
+
+function getTaskById(id) {
+  return tasks.find(t => t.id === id);
+}
+
+function isProjectMember(projectId, userId) {
+  const project = getProjectById(projectId);
+  if (!project) return false;
+  return project.memberIds.includes(userId);
+}
+
+// Notify helper
+function createNotification(userId, type, data) {
+  const notification = {
+    id: genId(),
+    userId,
+    type,
+    data,
+    read: false,
+  };
+  notifications.push(notification);
+  // Emit to user room
+  io.to(`user:${userId}`).emit('notification:new', notification);
+  return notification;
+}
+
+// ======== AUTH ROUTES ========
+
+// Register
+app.post('/auth/register', async (req, res) => {
+  const { email, password, name } = req.body;
+  if (!email || !password || !name) return res.status(400).json({ error: 'Missing fields' });
+  if (users.some(u => u.email === email)) {
+    return res.status(400).json({ error: 'Email already in use' });
+  }
+  const passwordHash = await bcrypt.hash(password, 10);
+  const user = { id: genId(), email, name, passwordHash };
+  users.push(user);
+  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '1d' });
+  res.json({ token, user: { id: user.id, email: user.email, name: user.name } });
+});
+
+// Login
+app.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = users.find(u => u.email === email);
+  if (!user) return res.status(400).json({ error: 'Invalid credentials' });
+  const match = await bcrypt.compare(password, user.passwordHash);
+  if (!match) return res.status(400).json({ error: 'Invalid credentials' });
+  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '1d' });
+  res.json({ token, user: { id: user.id, email: user.email, name: user.name } });
+});
+
+// Get current user
+app.get('/auth/me', authRequired, (req, res) => {
+  const user = getUserById(req.user.id);
+  res.json({ id: user.id, email: user.email, name: user.name });
+});
+
+// ======== PROJECTS ========
+
+// List user's projects
+app.get('/projects', authRequired, (req, res) => {
+  const myProjects = projects.filter(p => p.memberIds.includes(req.user.id));
+  res.json(myProjects);
+});
+
+// Create project
+app.post('/projects', authRequired, (req, res) => {
+  const { name } = req.body;
+  if (!name) return res.status(400).json({ error: 'Name is required' });
+  const project = {
+    id: genId(),
+    name,
+    ownerId: req.user.id,
+    memberIds: [req.user.id],
+  };
+  projects.push(project);
+  res.json(project);
+});
+
+// Get single project with boards
+app.get('/projects/:projectId', authRequired, (req, res) => {
+  const project = getProjectById(req.params.projectId);
+  if (!project) return res.status(404).json({ error: 'Not found' });
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const projectBoards = boards.filter(b => b.projectId === project.id);
+  res.json({ project, boards: projectBoards });
+});
+
+// Add member to project (simple: by email)
+app.post('/projects/:projectId/members', authRequired, (req, res) => {
+  const { email } = req.body;
+  const project = getProjectById(req.params.projectId);
+  if (!project) return res.status(404).json({ error: 'Not found' });
+  if (project.ownerId !== req.user.id) return res.status(403).json({ error: 'Only owner can add members' });
+  const user = users.find(u => u.email === email);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!project.memberIds.includes(user.id)) {
+    project.memberIds.push(user.id);
+  }
+  res.json(project);
+});
+
+// ======== BOARDS ========
+
+// List boards for project
+app.get('/projects/:projectId/boards', authRequired, (req, res) => {
+  const project = getProjectById(req.params.projectId);
+  if (!project) return res.status(404).json({ error: 'Not found' });
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const projectBoards = boards.filter(b => b.projectId === project.id);
+  res.json(projectBoards);
+});
+
+// Create board
+app.post('/projects/:projectId/boards', authRequired, (req, res) => {
+  const { name } = req.body;
+  const project = getProjectById(req.params.projectId);
+  if (!project) return res.status(404).json({ error: 'Not found' });
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const board = {
+    id: genId(),
+    name,
+    projectId: project.id,
+  };
+  boards.push(board);
+  res.json(board);
+});
+
+// ======== COLUMNS ========
+
+// Get columns for board
+app.get('/boards/:boardId/columns', authRequired, (req, res) => {
+  const board = getBoardById(req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'Not found' });
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const boardColumns = columns
+    .filter(c => c.boardId === board.id)
+    .sort((a, b) => a.position - b.position);
+  res.json(boardColumns);
+});
+
+// Create column
+app.post('/boards/:boardId/columns', authRequired, (req, res) => {
+  const { name } = req.body;
+  const board = getBoardById(req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'Not found' });
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const position = columns.filter(c => c.boardId === board.id).length;
+  const column = {
+    id: genId(),
+    name,
+    boardId: board.id,
+    position
+  };
+  columns.push(column);
+  res.json(column);
+});
+
+// ======== TASKS ========
+
+// Get tasks for a board grouped by column
+app.get('/boards/:boardId/tasks', authRequired, (req, res) => {
+  const board = getBoardById(req.params.boardId);
+  if (!board) return res.status(404).json({ error: 'Not found' });
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+  const boardColumns = columns.filter(c => c.boardId === board.id);
+  const result = boardColumns.map(col => ({
+    column: col,
+    tasks: tasks
+      .filter(t => t.columnId === col.id)
+      .sort((a, b) => a.position - b.position)
+  }));
+  res.json(result);
+});
+
+// Create task in a column
+app.post('/columns/:columnId/tasks', authRequired, (req, res) => {
+  const { title, description, assigneeId } = req.body;
+  const column = getColumnById(req.params.columnId);
+  if (!column) return res.status(404).json({ error: 'Not found' });
+  const board = getBoardById(column.boardId);
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  const position = tasks.filter(t => t.columnId === column.id).length;
+  const task = {
+    id: genId(),
+    title,
+    description: description || '',
+    columnId: column.id,
+    assigneeId: assigneeId || null,
+    createdBy: req.user.id,
+    position
+  };
+  tasks.push(task);
+
+  // Notify assignee
+  if (assigneeId && assigneeId !== req.user.id) {
+    createNotification(assigneeId, 'TASK_ASSIGNED', {
+      taskId: task.id,
+      title: task.title,
+      projectId: project.id,
+      boardId: board.id,
+    });
+  }
+
+  // Broadcast via websocket to board room
+  io.to(`board:${board.id}`).emit('task:created', task);
+
+  res.json(task);
+});
+
+// Get single task with comments
+app.get('/tasks/:taskId', authRequired, (req, res) => {
+  const task = getTaskById(req.params.taskId);
+  if (!task) return res.status(404).json({ error: 'Not found' });
+  const column = getColumnById(task.columnId);
+  const board = getBoardById(column.boardId);
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  const taskComments = comments.filter(c => c.taskId === task.id);
+  res.json({ task, comments: taskComments });
+});
+
+// Update task (move column, change title, description, assignee)
+app.patch('/tasks/:taskId', authRequired, (req, res) => {
+  const task = getTaskById(req.params.taskId);
+  if (!task) return res.status(404).json({ error: 'Not found' });
+
+  const oldColumn = getColumnById(task.columnId);
+  const oldBoard = getBoardById(oldColumn.boardId);
+  const project = getProjectById(oldBoard.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  const { title, description, assigneeId, columnId, position } = req.body;
+
+  if (title !== undefined) task.title = title;
+  if (description !== undefined) task.description = description;
+  if (assigneeId !== undefined) {
+    const oldAssignee = task.assigneeId;
+    task.assigneeId = assigneeId;
+
+    if (assigneeId && assigneeId !== oldAssignee && assigneeId !== req.user.id) {
+      createNotification(assigneeId, 'TASK_ASSIGNED', {
+        taskId: task.id,
+        title: task.title,
+        projectId: project.id,
+        boardId: oldBoard.id,
+      });
+    }
+  }
+
+  if (columnId !== undefined) {
+    const newColumn = getColumnById(columnId);
+    if (!newColumn) return res.status(400).json({ error: 'Invalid columnId' });
+    task.columnId = newColumn.id;
+  }
+
+  if (position !== undefined) {
+    task.position = position;
+  }
+
+  // Broadcast update
+  io.to(`board:${oldBoard.id}`).emit('task:updated', task);
+
+  res.json(task);
+});
+
+// Delete task
+app.delete('/tasks/:taskId', authRequired, (req, res) => {
+  const task = getTaskById(req.params.taskId);
+  if (!task) return res.status(404).json({ error: 'Not found' });
+  const column = getColumnById(task.columnId);
+  const board = getBoardById(column.boardId);
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  tasks = tasks.filter(t => t.id !== task.id);
+  comments = comments.filter(c => c.taskId !== task.id);
+
+  io.to(`board:${board.id}`).emit('task:deleted', { id: task.id });
+
+  res.json({ success: true });
+});
+
+// ======== COMMENTS ========
+
+// List comments for a task
+app.get('/tasks/:taskId/comments', authRequired, (req, res) => {
+  const task = getTaskById(req.params.taskId);
+  if (!task) return res.status(404).json({ error: 'Not found' });
+  const column = getColumnById(task.columnId);
+  const board = getBoardById(column.boardId);
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  const taskComments = comments.filter(c => c.taskId === task.id);
+  res.json(taskComments);
+});
+
+// Add comment to task
+app.post('/tasks/:taskId/comments', authRequired, (req, res) => {
+  const { body } = req.body;
+  const task = getTaskById(req.params.taskId);
+  if (!task) return res.status(404).json({ error: 'Not found' });
+  const column = getColumnById(task.columnId);
+  const board = getBoardById(column.boardId);
+  const project = getProjectById(board.projectId);
+  if (!isProjectMember(project.id, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
+
+  const comment = {
+    id: genId(),
+    taskId: task.id,
+    authorId: req.user.id,
+    body,
+  };
+  comments.push(comment);
+
+  // Notify assignee and task creator
+  const notifyUsers = new Set();
+  if (task.assigneeId && task.assigneeId !== req.user.id) notifyUsers.add(task.assigneeId);
+  if (task.createdBy && task.createdBy !== req.user.id) notifyUsers.add(task.createdBy);
+
+  notifyUsers.forEach(userId => {
+    createNotification(userId, 'TASK_COMMENT', {
+      taskId: task.id,
+      title: task.title,
+      projectId: project.id,
+      boardId: board.id,
+      commentBody: body.slice(0, 100)
+    });
+  });
+
+  io.to(`board:${board.id}`).emit('comment:created', comment);
+
+  res.json(comment);
+});
+
+// ======== NOTIFICATIONS ========
+
+// List current user's notifications
+app.get('/notifications', authRequired, (req, res) => {
+  const my = notifications.filter(n => n.userId === req.user.id);
+  res.json(my);
+});
+
+// Mark as read
+app.patch('/notifications/:id/read', authRequired, (req, res) => {
+  const notification = notifications.find(n => n.id === req.params.id && n.userId === req.user.id);
+  if (!notification) return res.status(404).json({ error: 'Not found' });
+  notification.read = true;
+  res.json(notification);
+});
+
+// ======== WEBSOCKETS ========
+
+io.on('connection', (socket) => {
+  console.log('socket connected', socket.id);
+
+  // simple auth via query token for demo
+  const { token } = socket.handshake.auth || {};
+  if (token) {
+    try {
+      const payload = jwt.verify(token, JWT_SECRET);
+      socket.user = { id: payload.id, email: payload.email };
+      // join user room for notifications
+      socket.join(`user:${socket.user.id}`);
+    } catch (err) {
+      console.log('Invalid WS token');
+    }
+  }
+
+  socket.on('joinBoard', ({ boardId }) => {
+    const board = getBoardById(boardId);
+    if (!board || !socket.user) return;
+    const project = getProjectById(board.projectId);
+    if (!isProjectMember(project.id, socket.user.id)) return;
+    socket.join(`board:${boardId}`);
+  });
+
+  socket.on('disconnect', () => {
+    console.log('socket disconnected', socket.id);
+  });
+});
+
+// ======== MINIMAL FRONTEND ========
+
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+// ======== START SERVER ========
+
+const PORT = process.env.PORT || 4000;
+server.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+});
